@@ -39,6 +39,10 @@ export interface ProviderKey {
   enabled: boolean;
   label?: string;
   max_concurrency?: number | null;
+  /** 这把 key 自己的本地限流：每分钟请求数；空为不限。 */
+  rpm?: number | null;
+  /** 这把 key 自己的本地限流：每分钟 token 数；空为不限。 */
+  tpm?: number | null;
 }
 
 export interface ProviderAccount {

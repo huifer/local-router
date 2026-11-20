@@ -8,6 +8,17 @@
 
 ### Added
 
+- **单把上游 API key 的并发与分钟级限流**：`ProviderKey` 新增
+  `max_concurrency` / `rpm` / `tpm`，可按凭据独立设置最大同时请求数、
+  每分钟请求数与每分钟 token 数。并发超限在该 key 前排队；RPM/TPM 超限只
+  跳过这把 key，继续尝试同 provider 的下一把 key，不误触发上游 429 冷却。
+  provider 级与 key 级准入会一起判定，不会出现 key 被拒但 provider 计数
+  已被误加。并发上限热更新立即生效，降低上限不会取消已在途请求，但不会再
+  放入新请求。入口：控制台 Provider 抽屉的每把 key 行、CLI
+  `provider limit <id> --key-id <id> --rpm/--tpm`、
+  `PATCH /api/providers/{id}/keys/{key_id}`；流式、非流式与媒体上游调用
+  都执行同一并发闸门。
+
 - **`scripts/probe_providers.py`**：批量探测上游可用性——对每个启用的
   provider 发一个最小对话，把「可用 / 4xx 上游拒绝 / 5xx 与超时」分开列出；
   支持 `--provider` 过滤、`--cascade` 探测 magpie 级联的每个上游前缀、

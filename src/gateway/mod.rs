@@ -803,6 +803,7 @@ async fn caller_rate_limits(g: &Gateway, caller: &CallerIdentity) -> Result<(), 
         rate_limit::Decision::Limited {
             reason,
             retry_after_secs,
+            ..
         } => Err((reason, retry_after_secs)),
     }
 }
@@ -1073,32 +1074,59 @@ async fn media_target(g: &Gateway, requested: &str) -> Result<Target, ApiError> 
             human_duration(seconds_until_open)
         )));
     }
-    let secret = provider
-        .enabled_keys()
-        .next()
-        .map(|k| k.key.clone())
-        .unwrap_or_default();
-    let key_id = provider
-        .enabled_keys()
-        .next()
-        .map(|k| k.id.clone())
+    let key = provider.enabled_keys().next();
+    let secret = key.map(|key| key.key.clone()).unwrap_or_default();
+    let key_id = key
+        .map(|key| key.id.clone())
         .unwrap_or_else(|| "session".to_string());
-    let max_concurrency = provider
-        .enabled_keys()
-        .next()
-        .and_then(|k| k.max_concurrency)
-        .or(provider.max_concurrency);
-    Ok(Target {
+    let max_concurrency = match key.and_then(|key| key.max_concurrency) {
+        Some(limit) => Some(limit),
+        None => provider.max_concurrency,
+    };
+    let target = Target {
         provider_id: provider.id.clone(),
         provider_name: provider.name.clone(),
         key_id,
-        key_label: None,
+        key_label: key.and_then(|key| key.label.clone()),
         max_concurrency,
+        rpm: key.and_then(|key| key.rpm),
+        tpm: key.and_then(|key| key.tpm),
         secret,
         model,
         protocol: provider.protocol,
         asked: requested.to_string(),
-    })
+    };
+    // Media requests count against RPM. Media responses do not report the
+    // token usage needed to enforce TPM or token budgets accurately.
+    let provider_scope = rate_limit::provider_scope(&target.provider_id);
+    let key_scope = rate_limit::key_scope(&target.provider_id, &target.key_id);
+    let limits = [
+        rate_limit::Limit {
+            scope: &provider_scope,
+            rpm: provider.rpm,
+            tpm: None,
+            daily_tokens: None,
+            monthly_cost: None,
+        },
+        rate_limit::Limit {
+            scope: &key_scope,
+            rpm: target.rpm,
+            tpm: None,
+            daily_tokens: None,
+            monthly_cost: None,
+        },
+    ];
+    if let rate_limit::Decision::Limited { reason, scope, .. } =
+        g.state.rate_limits.check_many(&limits)
+    {
+        let scope_label = if scope == key_scope {
+            format!("provider {} key {}", target.provider_id, target.key_id)
+        } else {
+            format!("provider {}", target.provider_id)
+        };
+        return Err(ApiError::RateLimited(format!("{reason} for {scope_label}")));
+    }
+    Ok(target)
 }
 
 /// Make the base URL for an auxiliary media endpoint.
@@ -1180,6 +1208,13 @@ async fn send_media_json_raw(
         .provider(&target.provider_id)
         .cloned()
         .ok_or_else(|| ApiError::NotFound("the provider disappeared".into()))?;
+    let _concurrency_permit = g
+        .concurrency
+        .acquire(
+            &format!("{}:{}", target.provider_id, target.key_id),
+            target.max_concurrency,
+        )
+        .await;
     let headers = target_headers(&provider, target, None, false, None, None).await?;
     let url = media_url(&provider, target, kind, None)?;
     tracing::debug!("media request to {url}");
@@ -1213,6 +1248,13 @@ async fn send_media_multipart(
         .provider(&target.provider_id)
         .cloned()
         .ok_or_else(|| ApiError::NotFound("the provider disappeared".into()))?;
+    let _concurrency_permit = g
+        .concurrency
+        .acquire(
+            &format!("{}:{}", target.provider_id, target.key_id),
+            target.max_concurrency,
+        )
+        .await;
     let headers = target_headers(&provider, target, None, false, None, None).await?;
     let url = media_url(&provider, target, kind, None)?;
     let http = g
@@ -1319,6 +1361,13 @@ async fn media_task_request(
         Ok(url) => url,
         Err(e) => return error_response(&e),
     };
+    let _concurrency_permit = g
+        .concurrency
+        .acquire(
+            &format!("{}:{}", task.target.provider_id, task.target.key_id),
+            task.target.max_concurrency,
+        )
+        .await;
     let auth = match target_headers(&task.provider, &task.target, None, false, None, None).await {
         Ok(headers) => headers,
         Err(e) => return error_response(&e),
@@ -2081,21 +2130,35 @@ async fn handle(
                 continue;
             }
         }
-        // The provider's own RPM/TPM throttle. It is a local limit, not a
-        // vendor 429, so skipping the target must not start a cooldown: the
-        // next target answers instead.
-        if let rate_limit::Decision::Limited { reason, .. } = g.state.rate_limits.check(
-            &rate_limit::provider_scope(&target.provider_id),
-            provider.rpm,
-            provider.tpm,
-            provider.daily_tokens,
-            None,
-        ) {
-            // Say which limit fired: a spent daily token budget and a full
-            // RPM window are different things to fix.
-            last_error =
-                ApiError::RateLimited(format!("{reason} for provider {}", target.provider_id));
-            note_skipped(&g, &link, &target, &reason);
+        let provider_scope = rate_limit::provider_scope(&target.provider_id);
+        let key_scope = rate_limit::key_scope(&target.provider_id, &target.key_id);
+        let limits = [
+            rate_limit::Limit {
+                scope: &provider_scope,
+                rpm: provider.rpm,
+                tpm: provider.tpm,
+                daily_tokens: provider.daily_tokens,
+                monthly_cost: None,
+            },
+            rate_limit::Limit {
+                scope: &key_scope,
+                rpm: target.rpm,
+                tpm: target.tpm,
+                daily_tokens: None,
+                monthly_cost: None,
+            },
+        ];
+        if let rate_limit::Decision::Limited { reason, scope, .. } =
+            g.state.rate_limits.check_many(&limits)
+        {
+            let scope_label = if scope == key_scope {
+                format!("provider {} key {}", target.provider_id, target.key_id)
+            } else {
+                format!("provider {}", target.provider_id)
+            };
+            let message = format!("{reason} for {scope_label}");
+            last_error = ApiError::RateLimited(message.clone());
+            note_skipped(&g, &link, &target, &message);
             continue;
         }
         let started = Instant::now();
@@ -2371,6 +2434,13 @@ fn record_usage_windows(state: &AppState, rec: &usage::UsageRecord) {
             state
                 .rate_limits
                 .record(&rate_limit::provider_scope(&rec.provider), tokens, None);
+            if let Some(key_id) = rec.key_id.as_deref() {
+                state.rate_limits.record(
+                    &rate_limit::key_scope(&rec.provider, key_id),
+                    tokens,
+                    None,
+                );
+            }
         }
         if let Some(caller_id) = &rec.caller_key_id {
             state
@@ -3729,7 +3799,7 @@ fn build_stream(
     record_usage: bool,
     started: Instant,
     sqlite: Option<store::Store>,
-    concurrency_permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    concurrency_permit: Option<crate::gateway::concurrency::Permit>,
     link: Option<TraceLink>,
     monitor: Arc<crate::sysmon::Monitor>,
     state: AppState,

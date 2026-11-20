@@ -26,6 +26,11 @@ struct Vendor {
     hits: Arc<AtomicUsize>,
     /// Answer with this status instead of 200 when set.
     fail_with: Arc<AtomicUsize>,
+    /// Hold each answer for this long, so concurrency can be observed.
+    delay_ms: Arc<AtomicUsize>,
+    /// Requests being handled right now, and the high-water mark.
+    active: Arc<AtomicUsize>,
+    max_active: Arc<AtomicUsize>,
 }
 
 async fn vendor_chat(
@@ -33,28 +38,37 @@ async fn vendor_chat(
     body: axum::body::Bytes,
 ) -> (StatusCode, Json<Value>) {
     vendor.hits.fetch_add(1, Ordering::SeqCst);
+    let active = vendor.active.fetch_add(1, Ordering::SeqCst) + 1;
+    vendor.max_active.fetch_max(active, Ordering::SeqCst);
+    let delay = vendor.delay_ms.load(Ordering::SeqCst);
+    if delay > 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(delay as u64)).await;
+    }
     let fail = vendor.fail_with.load(Ordering::SeqCst);
-    if fail != 0 {
-        return (
+    let response = if fail != 0 {
+        (
             StatusCode::from_u16(fail as u16).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
             Json(json!({"error": {"message": "the vendor refused"}})),
-        );
-    }
-    let req: Value = serde_json::from_slice(&body).unwrap_or(json!({}));
-    (
-        StatusCode::OK,
-        Json(json!({
-            "id": "chatcmpl-e2e",
-            "object": "chat.completion",
-            "model": req["model"].as_str().unwrap_or("m"),
-            "choices": [{
-                "index": 0,
-                "message": {"role": "assistant", "content": "the mock says hi"},
-                "finish_reason": "stop",
-            }],
-            "usage": {"prompt_tokens": 3, "completion_tokens": 5, "total_tokens": 8},
-        })),
-    )
+        )
+    } else {
+        let req: Value = serde_json::from_slice(&body).unwrap_or(json!({}));
+        (
+            StatusCode::OK,
+            Json(json!({
+                "id": "chatcmpl-e2e",
+                "object": "chat.completion",
+                "model": req["model"].as_str().unwrap_or("m"),
+                "choices": [{
+                    "index": 0,
+                    "message": {"role": "assistant", "content": "the mock says hi"},
+                    "finish_reason": "stop",
+                }],
+                "usage": {"prompt_tokens": 3, "completion_tokens": 5, "total_tokens": 8},
+            })),
+        )
+    };
+    vendor.active.fetch_sub(1, Ordering::SeqCst);
+    response
 }
 
 async fn vendor_models() -> Json<Value> {
@@ -177,6 +191,18 @@ fn provider(id: &str, port: u16, models: &[&str], keys: usize) -> Provider {
         schedule: Vec::new(),
         media_models: Vec::new(),
         media_paths: None,
+    }
+}
+
+fn upstream_key(id: &str, secret: &str) -> ProviderKey {
+    ProviderKey {
+        id: id.into(),
+        key: secret.into(),
+        enabled: true,
+        label: None,
+        max_concurrency: None,
+        rpm: None,
+        tpm: None,
     }
 }
 
@@ -573,6 +599,106 @@ async fn two_keys_are_tried_in_turn() {
         .await;
     let hits = world.vendor_hits.load(Ordering::SeqCst);
     assert_eq!(hits, 2, "both keys should have been tried");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_rate_limit_skips_to_the_next_key() {
+    let mut config = base_config();
+    let mut first = upstream_key("key-a", "sk-a");
+    first.rpm = Some(1);
+    let mut second = upstream_key("key-b", "sk-b");
+    second.rpm = Some(1);
+    config.providers[0].keys = vec![first, second];
+    let world = world(config).await;
+    let request =
+        json!({"model": "mock/mock-small", "messages": [{"role": "user", "content": "hi"}]});
+
+    // First key uses its only slot.
+    assert_eq!(
+        world
+            .post("/v1/chat/completions", "local-router", request.clone())
+            .await
+            .0,
+        200
+    );
+    // The next request skips key-a and is served by key-b, without a 429
+    // cooldown: a local rate limit is not a vendor refusal.
+    assert_eq!(
+        world
+            .post("/v1/chat/completions", "local-router", request.clone())
+            .await
+            .0,
+        200
+    );
+    let (status, body) = world
+        .post("/v1/chat/completions", "local-router", request)
+        .await;
+    assert_eq!(status, 429, "{body}");
+    let message = body["error"]["message"].as_str().unwrap_or_default();
+    assert!(message.contains("requests/minute"), "{message}");
+    assert!(message.contains("key"), "{message}");
+    assert_eq!(
+        world.vendor_hits.load(Ordering::SeqCst),
+        2,
+        "the third request must not reach the vendor"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_token_limit_is_enforced_after_the_first_reply() {
+    let mut config = base_config();
+    let mut key = upstream_key("key-a", "sk-a");
+    key.tpm = Some(8);
+    config.providers[0].keys = vec![key];
+    let world = world(config).await;
+    let request =
+        json!({"model": "mock/mock-small", "messages": [{"role": "user", "content": "hi"}]});
+
+    // The mock reports 3 input + 5 output tokens: exactly the limit.
+    assert_eq!(
+        world
+            .post("/v1/chat/completions", "local-router", request.clone())
+            .await
+            .0,
+        200
+    );
+    let (status, body) = world
+        .post("/v1/chat/completions", "local-router", request)
+        .await;
+    assert_eq!(status, 429, "{body}");
+    let message = body["error"]["message"].as_str().unwrap_or_default();
+    assert!(message.contains("tokens/minute"), "{message}");
+    assert_eq!(world.vendor_hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_key_concurrency_limit_queues_the_second_request() {
+    let mut config = base_config();
+    let mut key = upstream_key("key-a", "sk-a");
+    key.max_concurrency = Some(1);
+    config.providers[0].keys = vec![key];
+    let world = world(config).await;
+    world.vendor.delay_ms.store(150, Ordering::SeqCst);
+
+    let one = world.post(
+        "/v1/chat/completions",
+        "local-router",
+        json!({"model": "mock/mock-small", "messages": [{"role": "user", "content": "one"}]}),
+    );
+    let two = world.post(
+        "/v1/chat/completions",
+        "local-router",
+        json!({"model": "mock/mock-small", "messages": [{"role": "user", "content": "two"}]}),
+    );
+    let (first, second) = tokio::join!(one, two);
+    assert_eq!(first.0, 200, "{:?}", first.1);
+    assert_eq!(second.0, 200, "{:?}", second.1);
+    assert_eq!(
+        world.vendor.max_active.load(Ordering::SeqCst),
+        1,
+        "a key limited to one request must never have two upstream calls in flight"
+    );
+    assert_eq!(world.vendor_hits.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test(flavor = "multi_thread")]

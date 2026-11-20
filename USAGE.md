@@ -259,9 +259,10 @@ local-router provider list
 local-router provider expose deepseek deepseek-chat deepseek-reasoner   # 改暴露的模型
 local-router provider models deepseek          # 拉厂商自己的模型列表
 local-router provider test deepseek             # 发一个真实请求测连通性
-local-router provider key deepseek sk-第二个key  # 加一把 key（多 key 轮试）
+local-router provider key deepseek sk-第二个key  # 加一把 key（多 key 轮试；会打印生成的 key id）
 local-router provider concurrency deepseek <key-id|session> 4  # 单把 key 的最大同时请求数，超限排队；0 取消
-local-router provider limit deepseek --rpm 60 --tpm 100000  # 限流（0 关闭）；caller key 同理走控制台/PATCH
+local-router provider limit deepseek --rpm 60 --tpm 100000  # provider 级限流（0 关闭）；caller key 同理走控制台/PATCH
+local-router provider limit deepseek --key-id <key-id> --rpm 30 --tpm 200000  # 单把 key 自己的限流（与 provider 级独立）
 local-router provider limit deepseek --daily-tokens 5000000  # 每日 token 额度（UTC 翻日，0 关闭）
 local-router provider schedule deepseek                          # 看使用时段
 local-router provider schedule deepseek --window 22:00-08:00     # 只在每晚 22 点到次日 8 点用这家（跨午夜）
@@ -1026,15 +1027,21 @@ caller-key id 唯一、group 引用的 provider 必须存在）、以及**乐观
 
 ### 8.2 远程限流
 
-每把上游和每把调用方 key 都能配本地限流（RPM / TPM / 日预算），配置走上面
-的导出/导入或直接改 config.json：
+每把上游、每把上游 API key 和每把调用方 key 都能配本地限流（RPM / TPM /
+日预算），配置走上面的导出/导入或直接改 config.json：
 
 ```json
 {
   "providers": [{
     "id": "anthropic",
-    "rpm": 60,       // 每分钟最多 60 个请求
-    "tpm": 100000   // 每分钟最多 10 万 token
+    "rpm": 60,       // provider 级：每分钟最多 60 个请求
+    "tpm": 100000,  // provider 级：每分钟最多 10 万 token
+    "keys": [{
+      "id": "key-a", "key": "sk-...", "enabled": true,
+      "max_concurrency": 2,  // 这把 key 最多 2 个同时请求
+      "rpm": 30,             // 这把 key 每分钟最多 30 个请求
+      "tpm": 50000           // 这把 key 每分钟最多 5 万 token
+    }]
   }],
   "caller_keys": [{
     "id": "laptop", "key": "sk-...", "enabled": true,
@@ -1045,8 +1052,11 @@ caller-key id 唯一、group 引用的 provider 必须存在）、以及**乐观
 
 - **上游级**限流打满 = 跳过该目标换下一个（不触发 429 冷却）；全部目标都打满才
   对调用方报 429。
+- **单把上游 key** 的 `max_concurrency` / `rpm` / `tpm` 独立于 provider 级：
+  超并发排队，超 RPM/TPM 只跳过这把 key 换同 provider 的下一把 key；
+  provider 级和 key 级的准入会一起判定，不会出现「key 被拒但 provider 计数已加」。
 - **调用方级**限流在路由前硬拒，报 429 并说明是哪条限制打满。
-- 日预算按 UTC 零点翻日，超限后到零点自动恢复。
+- `0` / `null` 表示不限制。日预算按 UTC 零点翻日，超限后到零点自动恢复。
 - 实时看每条限制的窗口用量：`GET /api/rate-limits`（也进 `/api/status` 和
   `/metrics` 的 `local_router_rate_limits_active` / `local_router_rate_limited_total`）。
 

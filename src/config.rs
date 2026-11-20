@@ -79,9 +79,19 @@ pub struct ProviderKey {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
     /// Maximum number of in-flight requests for this upstream API key.
-    /// None or zero means unlimited.
+    /// None inherits the provider limit; Some(0) explicitly means unlimited.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_concurrency: Option<usize>,
+    /// The most requests per minute this API key may make. This is a
+    /// per-credential local throttle, independent from the provider-wide
+    /// `Provider.rpm` limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rpm: Option<u64>,
+    /// The most tokens per minute this API key may spend. This is a
+    /// per-credential local throttle, independent from the provider-wide
+    /// `Provider.tpm` limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tpm: Option<u64>,
 }
 
 /// Where a provider's credential comes from.
@@ -116,6 +126,8 @@ impl ProviderKey {
             enabled: true,
             label: None,
             max_concurrency: None,
+            rpm: None,
+            tpm: None,
         }
     }
 }
@@ -1392,7 +1404,9 @@ mod config_surface_tests {
                 key: "sk-1".into(),
                 enabled: true,
                 label: Some("l".into()),
-                max_concurrency: None,
+                max_concurrency: Some(2),
+                rpm: Some(30),
+                tpm: Some(40_000),
             }],
             models: vec!["m".into()],
             model_map: BTreeMap::from([("m".into(), "real-m".into())]),

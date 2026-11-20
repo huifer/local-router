@@ -585,14 +585,18 @@ function KeyList({ provider }: { provider: Provider }) {
     }
   };
 
-  const setLimit = async (key: ProviderKey, raw: string) => {
+  const setLimit = async (
+    key: ProviderKey,
+    field: "max_concurrency" | "rpm" | "tpm",
+    raw: string,
+  ) => {
     const limit = raw.trim() ? Math.max(0, Number.parseInt(raw, 10) || 0) : 0;
     try {
       await api(`/api/providers/${encodeURIComponent(provider.id)}/keys/${encodeURIComponent(key.id)}`, {
         method: "PATCH",
-        body: { max_concurrency: limit },
+        body: { [field]: limit },
       });
-      toast.success(t("providers.concurrencySaved"));
+      toast.success(t(field === "max_concurrency" ? "providers.concurrencySaved" : "providers.limitSaved"));
     } catch (error) {
       toast.error((error as Error).message);
     }
@@ -614,27 +618,57 @@ function KeyList({ provider }: { provider: Provider }) {
         {provider.keys.map((key) => {
           const shown = revealed[key.id];
           return (
-            <div key={key.id} className="flex items-center gap-2 border border-border bg-secondary/40 px-2.5 py-2">
-              <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-foreground">
-                {shown ?? key.key}
-              </span>
-              {key.label ? <Badge className="shrink-0">{key.label}</Badge> : null}
-              <Button variant="ghost" size="sm" onClick={() => reveal(key)} disabled={busy === key.id}>
-                {shown ? t("providers.keyHide") : t("providers.keyShow")}
-              </Button>
-              <input
-                aria-label={t("providers.maxConcurrency")}
-                title={t("providers.maxConcurrencyHint")}
-                type="number"
-                min="0"
-                placeholder="∞"
-                defaultValue={key.max_concurrency ?? ""}
-                onBlur={(event) => void setLimit(key, event.currentTarget.value)}
-                className="h-7 w-14 border border-input bg-background px-1.5 text-center font-mono text-[10px]"
-              />
-              <Button variant="ghost" size="sm" onClick={() => copy(key)}>
-                <Copy /> {t("providers.keyCopy")}
-              </Button>
+            <div key={key.id} className="grid gap-2 border border-border bg-secondary/40 px-2.5 py-2">
+              <div className="flex items-center gap-2">
+                <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-foreground">
+                  {shown ?? key.key}
+                </span>
+                <span className="shrink-0 font-mono text-[9px] text-muted-foreground" title={t("providers.keyId")}>
+                  {key.id}
+                </span>
+                {key.label ? <Badge className="shrink-0">{key.label}</Badge> : null}
+                <Button variant="ghost" size="sm" onClick={() => reveal(key)} disabled={busy === key.id}>
+                  {shown ? t("providers.keyHide") : t("providers.keyShow")}
+                </Button>
+                <Button variant="ghost" size="sm" onClick={() => copy(key)}>
+                  <Copy /> {t("providers.keyCopy")}
+                </Button>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <input
+                  aria-label={t("providers.maxConcurrency")}
+                  title={t("providers.maxConcurrencyHint")}
+                  type="number"
+                  min="0"
+                  placeholder="∞"
+                  defaultValue={key.max_concurrency ?? ""}
+                  onBlur={(event) => void setLimit(key, "max_concurrency", event.currentTarget.value)}
+                  className="h-7 w-14 border border-input bg-background px-1.5 text-center font-mono text-[10px]"
+                />
+                <span className="font-mono text-[9px] text-muted-foreground">{t("providers.maxConcurrency")}</span>
+                <input
+                  aria-label={t("providers.rpm")}
+                  title={t("providers.rpmHint")}
+                  type="number"
+                  min="0"
+                  placeholder="∞"
+                  defaultValue={key.rpm ?? ""}
+                  onBlur={(event) => void setLimit(key, "rpm", event.currentTarget.value)}
+                  className="h-7 w-14 border border-input bg-background px-1.5 text-center font-mono text-[10px]"
+                />
+                <span className="font-mono text-[9px] text-muted-foreground">{t("providers.rpm")}</span>
+                <input
+                  aria-label={t("providers.tpm")}
+                  title={t("providers.tpmHint")}
+                  type="number"
+                  min="0"
+                  placeholder="∞"
+                  defaultValue={key.tpm ?? ""}
+                  onBlur={(event) => void setLimit(key, "tpm", event.currentTarget.value)}
+                  className="h-7 w-16 border border-input bg-background px-1.5 text-center font-mono text-[10px]"
+                />
+                <span className="font-mono text-[9px] text-muted-foreground">{t("providers.tpm")}</span>
+              </div>
             </div>
           );
         })}

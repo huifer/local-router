@@ -112,6 +112,10 @@ pub struct Target {
     pub key_label: Option<String>,
     /// Maximum in-flight requests for this target. None means unlimited.
     pub max_concurrency: Option<usize>,
+    /// Per-credential request limit (requests per minute).
+    pub rpm: Option<u64>,
+    /// Per-credential token limit (tokens per minute).
+    pub tpm: Option<u64>,
     pub secret: String,
     /// The model id the vendor knows.
     pub model: String,

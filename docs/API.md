@@ -91,7 +91,7 @@ provider 的 `models` 列表既是对外白名单，也是转发给上游的模�
 | 端点 | 用途 |
 | --- | --- |
 | `GET/PUT /api/config` | 完整配置快照（`?include_keys=true` 才带明文）；写入带 `revision` 乐观并发，过期写 409 |
-| `GET/POST/PATCH/DELETE /api/providers…` | 上游 CRUD；`POST /api/providers/{id}/test` 直接测试对话；`POST /api/providers/{id}/refresh` 拉厂商模型目录 |
+| `GET/POST/PATCH/DELETE /api/providers…` | 上游 CRUD；`PATCH /api/providers/{id}/keys/{key_id}` 可单独设置一把 key 的 `max_concurrency` / `rpm` / `tpm`（缺省字段保持不变；并发 `null` 继承 provider、`0` 明确不限，RPM/TPM 的 `null` 或 `0` 清除）；`POST /api/providers/{id}/test` 直接测试对话；`POST /api/providers/{id}/refresh` 拉厂商模型目录 |
 | `GET/POST/PATCH/DELETE /api/groups…` | 路由组 CRUD |
 | `GET /api/models` · caller-keys · settings | 模型目录 / 调用方 key / 全局设置 |
 | `GET /api/cooldowns` | 当前 429 冷却状态 |
@@ -106,7 +106,10 @@ provider 的 `models` 列表既是对外白名单，也是转发给上游的模�
 
 **PATCH `/api/providers/{id}` 新增字段**：`timeout_secs` / `connect_timeout_secs` /
 `first_byte_timeout_secs`（秒，`null` 或 `0` 清除）、`model_map`
-（`{"对外名":"上游真实id"}`，`null` 清空）。`POST /api/caller-keys`
+（`{"对外名":"上游真实id"}`，`null` 清空）。**PATCH `/api/providers/{id}/keys/{key_id}`**
+支持 `max_concurrency` / `rpm` / `tpm`；字段缺省时保持原值。并发 `null` 表示
+继承 provider 上限、`0` 表示这把 key 明确不限；RPM/TPM 的 `null` 或 `0` 清除，
+因此只改 RPM 不会误清并发或 TPM。`POST /api/caller-keys`
 支持 `models`（白名单）与 `expires_at`（RFC 3339，非法日期 400）。
 `POST/PATCH /api/groups` 支持 `scenarios` 场景路由对象。
 

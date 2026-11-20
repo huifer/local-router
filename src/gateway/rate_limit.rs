@@ -1,10 +1,12 @@
-//! Per-provider and per-caller-key rate limits: requests per minute (RPM),
-//! tokens per minute (TPM), a daily token budget, and a monthly USD budget.
+//! Per-provider, per-API-key and per-caller-key rate limits: requests per
+//! minute (RPM), tokens per minute (TPM), a daily token budget, and a
+//! monthly USD budget.
 //!
 //! This is a **local throttle**, not a vendor 429: skipping a target here
 //! must not start a cooldown, and hitting it must not be retried against the
 //! same provider forever. Limits live in the config (`Provider.rpm/tpm`,
-//! `CallerKey.rpm/tpm/daily_tokens`); the windows live here, in process
+//! `ProviderKey.rpm/tpm`, `CallerKey.rpm/tpm/daily_tokens`); the windows
+//! live here, in process
 //! memory, and reset with the daemon — the long-term account of what was
 //! spent stays in `usage.db`.
 //!
@@ -28,7 +30,30 @@ pub enum Decision {
     Limited {
         reason: String,
         retry_after_secs: u64,
+        /// The scope whose limit was full.
+        scope: String,
     },
+}
+
+/// One scope's local limits. Several scopes can be checked atomically, so
+/// a provider-wide limit and a per-key limit either both admit the request
+/// or neither does.
+#[derive(Debug, Clone, Copy)]
+pub struct Limit<'a> {
+    pub scope: &'a str,
+    pub rpm: Option<u64>,
+    pub tpm: Option<u64>,
+    pub daily_tokens: Option<u64>,
+    pub monthly_cost: Option<f64>,
+}
+
+impl Limit<'_> {
+    fn enabled(&self) -> bool {
+        self.rpm.is_some_and(|value| value > 0)
+            || self.tpm.is_some_and(|value| value > 0)
+            || self.daily_tokens.is_some_and(|value| value > 0)
+            || self.monthly_cost.is_some_and(|value| value > 0.0)
+    }
 }
 
 #[derive(Default)]
@@ -131,6 +156,12 @@ pub fn caller_scope(caller_key_id: &str) -> String {
     format!("caller:{caller_key_id}")
 }
 
+/// Scope key for one stored API key. It is deliberately distinct from the
+/// provider scope: the two limits are independent and can both be active.
+pub fn key_scope(provider_id: &str, key_id: &str) -> String {
+    format!("provider:{provider_id}:key:{key_id}")
+}
+
 impl Registry {
     /// Decide whether a request may pass for this scope. Does not reserve:
     /// the actual token cost is added by [`Registry::record`] once the reply
@@ -146,57 +177,89 @@ impl Registry {
         daily_tokens: Option<u64>,
         monthly_cost: Option<f64>,
     ) -> Decision {
-        if rpm.is_none() && tpm.is_none() && daily_tokens.is_none() && monthly_cost.is_none() {
+        self.check_many(&[Limit {
+            scope,
+            rpm,
+            tpm,
+            daily_tokens,
+            monthly_cost,
+        }])
+    }
+
+    /// Check several scopes as one admission decision. All limits are
+    /// inspected before any request is reserved, so a request rejected by
+    /// the per-key limit is not also counted against the provider limit.
+    pub fn check_many(&self, limits: &[Limit<'_>]) -> Decision {
+        if limits.iter().all(|limit| !limit.enabled()) {
             return Decision::Allow;
         }
         let now = Instant::now();
         let mut entries = self.entries.lock().expect("rate limit registry lock");
-        let entry = entries.entry(scope.to_string()).or_default();
-        entry.prune(now);
-        if rpm.is_some_and(|limit| entry.requests.len() as u64 >= limit) {
-            metrics::record_rate_limited(scope);
-            return Decision::Limited {
-                reason: format!(
-                    "the local rate limit of {} requests/minute is full",
-                    rpm.unwrap()
-                ),
-                retry_after_secs: entry.seconds_until_requests_free(now),
-            };
-        }
-        if tpm.is_some_and(|limit| entry.tokens_in_window() >= limit) {
-            metrics::record_rate_limited(scope);
-            return Decision::Limited {
-                reason: format!(
-                    "the local rate limit of {} tokens/minute is full",
-                    tpm.unwrap()
-                ),
-                retry_after_secs: entry.seconds_until_tokens_free(now),
-            };
-        }
-        if let Some(daily) = daily_tokens {
-            entry.day.roll();
-            if entry.day.used >= daily {
-                metrics::record_rate_limited(scope);
-                return Decision::Limited {
-                    reason: format!("the daily budget of {daily} tokens is spent"),
-                    retry_after_secs: seconds_until_utc_midnight(),
-                };
-            }
-        }
-        if let Some(monthly) = monthly_cost {
-            entry.month.roll();
-            if entry.month.used_usd >= monthly {
-                metrics::record_rate_limited(scope);
+
+        // First inspect every scope. Nothing is reserved until all of them
+        // pass, which keeps provider-wide and per-key counters in sync.
+        for limit in limits.iter().filter(|limit| limit.enabled()) {
+            let entry = entries.entry(limit.scope.to_string()).or_default();
+            entry.prune(now);
+            let rpm = limit.rpm.filter(|value| *value > 0);
+            let tpm = limit.tpm.filter(|value| *value > 0);
+            let daily_tokens = limit.daily_tokens.filter(|value| *value > 0);
+            let monthly_cost = limit.monthly_cost.filter(|value| *value > 0.0);
+            if rpm.is_some_and(|rpm| entry.requests.len() as u64 >= rpm) {
+                metrics::record_rate_limited(limit.scope);
                 return Decision::Limited {
                     reason: format!(
-                        "the monthly budget of ${monthly:.2} is spent (${:.2} used)",
-                        entry.month.used_usd
+                        "the local rate limit of {} requests/minute is full",
+                        rpm.unwrap()
                     ),
-                    retry_after_secs: seconds_until_next_month(),
+                    retry_after_secs: entry.seconds_until_requests_free(now),
+                    scope: limit.scope.to_string(),
                 };
             }
+            if tpm.is_some_and(|tpm| entry.tokens_in_window() >= tpm) {
+                metrics::record_rate_limited(limit.scope);
+                return Decision::Limited {
+                    reason: format!(
+                        "the local rate limit of {} tokens/minute is full",
+                        tpm.unwrap()
+                    ),
+                    retry_after_secs: entry.seconds_until_tokens_free(now),
+                    scope: limit.scope.to_string(),
+                };
+            }
+            if let Some(daily) = daily_tokens {
+                entry.day.roll();
+                if entry.day.used >= daily {
+                    metrics::record_rate_limited(limit.scope);
+                    return Decision::Limited {
+                        reason: format!("the daily budget of {daily} tokens is spent"),
+                        retry_after_secs: seconds_until_utc_midnight(),
+                        scope: limit.scope.to_string(),
+                    };
+                }
+            }
+            if let Some(monthly) = monthly_cost {
+                entry.month.roll();
+                if entry.month.used_usd >= monthly {
+                    metrics::record_rate_limited(limit.scope);
+                    return Decision::Limited {
+                        reason: format!(
+                            "the monthly budget of ${monthly:.2} is spent (${:.2} used)",
+                            entry.month.used_usd
+                        ),
+                        retry_after_secs: seconds_until_next_month(),
+                        scope: limit.scope.to_string(),
+                    };
+                }
+            }
         }
-        entry.requests.push_back(now);
+
+        // Every limit passed: reserve one request in every limited scope.
+        for limit in limits.iter().filter(|limit| limit.enabled()) {
+            if let Some(entry) = entries.get_mut(limit.scope) {
+                entry.requests.push_back(now);
+            }
+        }
         Decision::Allow
     }
 
@@ -268,7 +331,7 @@ impl Entry {
 /// One limited scope's live counters.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct RateRow {
-    /// `provider:<id>` or `caller:<id>`.
+    /// `provider:<id>`, `provider:<id>:key:<key-id>` or `caller:<id>`.
     pub scope: String,
     /// Requests admitted inside the current 60s window.
     pub requests_in_window: u64,
@@ -309,6 +372,16 @@ mod tests {
         let registry = Registry::default();
         assert!(matches!(
             registry.check("provider:x", None, None, None, None),
+            Decision::Allow
+        ));
+        assert!(registry.snapshot().is_empty());
+    }
+
+    #[test]
+    fn zero_limits_mean_unlimited() {
+        let registry = Registry::default();
+        assert!(matches!(
+            registry.check("provider:zero", Some(0), Some(0), Some(0), Some(0.0),),
             Decision::Allow
         ));
         assert!(registry.snapshot().is_empty());
@@ -381,6 +454,81 @@ mod tests {
     }
 
     #[test]
+    fn checking_provider_and_key_together_reserves_neither_on_refusal() {
+        let registry = Registry::default();
+        let provider_scope = String::from("provider:pool");
+        let key_scope = String::from("provider:pool:key:key-a");
+        let limits = [
+            Limit {
+                scope: &provider_scope,
+                rpm: Some(5),
+                tpm: None,
+                daily_tokens: None,
+                monthly_cost: None,
+            },
+            Limit {
+                scope: &key_scope,
+                rpm: Some(2),
+                tpm: None,
+                daily_tokens: None,
+                monthly_cost: None,
+            },
+        ];
+        for _ in 0..2 {
+            assert!(matches!(registry.check_many(&limits), Decision::Allow));
+        }
+        let Decision::Limited { scope, .. } = registry.check_many(&limits) else {
+            panic!("the per-key limit must refuse the third request");
+        };
+        assert_eq!(scope, key_scope);
+        let rows = registry.snapshot();
+        let provider = rows.iter().find(|row| row.scope == provider_scope).unwrap();
+        let key = rows.iter().find(|row| row.scope == key_scope).unwrap();
+        assert_eq!(
+            provider.requests_in_window, 2,
+            "a request refused by the key must not be charged to the provider"
+        );
+        assert_eq!(key.requests_in_window, 2);
+    }
+
+    #[test]
+    fn key_scopes_are_independent() {
+        let registry = Registry::default();
+        let first = String::from("provider:pool:key:key-a");
+        let second = String::from("provider:pool:key:key-b");
+        assert!(matches!(
+            registry.check_many(&[Limit {
+                scope: &first,
+                rpm: Some(1),
+                tpm: None,
+                daily_tokens: None,
+                monthly_cost: None,
+            }]),
+            Decision::Allow
+        ));
+        assert!(matches!(
+            registry.check_many(&[Limit {
+                scope: &first,
+                rpm: Some(1),
+                tpm: None,
+                daily_tokens: None,
+                monthly_cost: None,
+            }]),
+            Decision::Limited { .. }
+        ));
+        assert!(matches!(
+            registry.check_many(&[Limit {
+                scope: &second,
+                rpm: Some(1),
+                tpm: None,
+                daily_tokens: None,
+                monthly_cost: None,
+            }]),
+            Decision::Allow
+        ));
+    }
+
+    #[test]
     fn recording_into_an_unlimited_scope_creates_no_window() {
         let registry = Registry::default();
         registry.record("provider:never-limited", 100, None);
@@ -407,6 +555,7 @@ mod tests {
         let Decision::Limited {
             reason,
             retry_after_secs,
+            ..
         } = registry.check("caller:budget", None, None, None, Some(1.0))
         else {
             panic!("the spent monthly budget must refuse");

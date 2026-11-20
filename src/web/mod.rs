@@ -341,6 +341,8 @@ fn redact(provider: &Provider) -> Value {
             enabled: k.enabled,
             label: k.label.clone(),
             max_concurrency: k.max_concurrency,
+            rpm: k.rpm,
+            tpm: k.tpm,
         })
         .collect();
     serde_json::to_value(p).unwrap_or(json!({}))
@@ -791,6 +793,10 @@ struct AddKey {
     label: Option<String>,
     #[serde(default)]
     max_concurrency: Option<usize>,
+    #[serde(default)]
+    rpm: Option<u64>,
+    #[serde(default)]
+    tpm: Option<u64>,
 }
 
 async fn api_add_key(
@@ -815,6 +821,8 @@ async fn api_add_key(
                 enabled: true,
                 label: input.label,
                 max_concurrency: input.max_concurrency,
+                rpm: input.rpm.filter(|limit| *limit > 0),
+                tpm: input.tpm.filter(|limit| *limit > 0),
             });
             Ok(())
         })
@@ -831,8 +839,13 @@ async fn api_add_key(
 
 #[derive(serde::Deserialize)]
 struct UpdateKey {
-    #[serde(default)]
-    max_concurrency: Option<usize>,
+    /// Absent leaves the value alone; `null` or 0 clears it.
+    #[serde(default, deserialize_with = "de_optional_optional")]
+    max_concurrency: Option<Option<usize>>,
+    #[serde(default, deserialize_with = "de_optional_optional")]
+    rpm: Option<Option<u64>>,
+    #[serde(default, deserialize_with = "de_optional_optional")]
+    tpm: Option<Option<u64>>,
 }
 
 async fn api_update_key(
@@ -854,7 +867,15 @@ async fn api_update_key(
             let Some(key) = provider.keys.iter_mut().find(|key| key.id == key_id) else {
                 return Err("there is no such key".to_string());
             };
-            key.max_concurrency = input.max_concurrency.filter(|limit| *limit > 0);
+            if let Some(limit) = input.max_concurrency {
+                key.max_concurrency = limit;
+            }
+            if let Some(limit) = input.rpm {
+                key.rpm = limit.filter(|limit| *limit > 0);
+            }
+            if let Some(limit) = input.tpm {
+                key.tpm = limit.filter(|limit| *limit > 0);
+            }
             Ok(())
         })
         .await
@@ -1920,9 +1941,10 @@ async fn api_test_provider(
             ),
         ));
     }
-    let test_limit = test_key
-        .and_then(|key| key.max_concurrency)
-        .or(provider.max_concurrency);
+    let test_limit = match test_key.and_then(|key| key.max_concurrency) {
+        Some(limit) => Some(limit),
+        None => provider.max_concurrency,
+    };
     let _concurrency_permit = state
         .concurrency
         .acquire(&format!("{}:{}", id, test_key_id), test_limit)

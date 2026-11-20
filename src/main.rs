@@ -405,6 +405,9 @@ enum ProviderCmd {
     /// Set a provider's local rate limits (0 disables a limit).
     Limit {
         id: String,
+        /// Apply the limits to one stored API key instead of the provider.
+        #[arg(long)]
+        key_id: Option<String>,
         /// The most requests per minute (0 disables).
         #[arg(long, default_value = None)]
         rpm: Option<u64>,
@@ -983,7 +986,7 @@ async fn provider_cmd(cmd: ProviderCmd) -> anyhow::Result<()> {
                         .iter_mut()
                         .find(|key| key.id == key_id)
                         .with_context(|| format!("there is no key {key_id} on provider {id}"))?;
-                    key.max_concurrency = value;
+                    key.max_concurrency = Some(limit);
                 }
                 value.map_or_else(|| "unlimited".into(), |n| n.to_string())
             };
@@ -992,6 +995,7 @@ async fn provider_cmd(cmd: ProviderCmd) -> anyhow::Result<()> {
         }
         ProviderCmd::Limit {
             id,
+            key_id,
             rpm,
             tpm,
             daily_tokens,
@@ -1000,6 +1004,35 @@ async fn provider_cmd(cmd: ProviderCmd) -> anyhow::Result<()> {
                 anyhow::bail!("pass --rpm, --tpm and/or --daily-tokens (0 disables a limit)");
             }
             let mut shown = Vec::new();
+            if let Some(key_id) = key_id {
+                if daily_tokens.is_some() {
+                    anyhow::bail!("--daily-tokens is provider-wide; omit --key-id to set it");
+                }
+                let key = config
+                    .provider_mut(&id)
+                    .with_context(|| format!("there is no provider called {id}"))?
+                    .keys
+                    .iter_mut()
+                    .find(|key| key.id == key_id)
+                    .with_context(|| format!("there is no key {key_id} on provider {id}"))?;
+                if let Some(n) = rpm {
+                    key.rpm = (n > 0).then_some(n);
+                    shown.push(format!(
+                        "rpm {}",
+                        key.rpm.map_or_else(|| "off".into(), |v| v.to_string())
+                    ));
+                }
+                if let Some(n) = tpm {
+                    key.tpm = (n > 0).then_some(n);
+                    shown.push(format!(
+                        "tpm {}",
+                        key.tpm.map_or_else(|| "off".into(), |v| v.to_string())
+                    ));
+                }
+                save_config(&config)?;
+                println!("{id}/{key_id} rate limit: {}", shown.join(", "));
+                return Ok(());
+            }
             {
                 let provider = config
                     .provider_mut(&id)
@@ -1032,15 +1065,17 @@ async fn provider_cmd(cmd: ProviderCmd) -> anyhow::Result<()> {
             println!("{id} rate limit: {}", shown.join(", "));
         }
         ProviderCmd::Key { id, key } => {
-            let count = {
+            let (count, key_id) = {
                 let Some(p) = config.provider_mut(&id) else {
                     anyhow::bail!("there is no provider called {id}");
                 };
-                p.keys.push(ProviderKey::new(key));
-                p.keys.len()
+                let key = ProviderKey::new(key);
+                let key_id = key.id.clone();
+                p.keys.push(key);
+                (p.keys.len(), key_id)
             };
             save_config(&config)?;
-            println!("{id} now has {count} keys");
+            println!("added key {key_id} to {id} ({count} keys total)");
         }
         ProviderCmd::Headers { id } => {
             let Some(p) = config.provider(&id) else {

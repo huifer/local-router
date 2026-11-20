@@ -81,7 +81,10 @@ local-router 的配置是**一个 JSON 文件 + 若干运行时文件**，没有
   "responses_base_url": null,
   "gemini_base_url": null,
 
-  "keys": [{ "id": "7f6724dd", "key": "sk-…", "enabled": true, "label": null }],
+  "keys": [{
+    "id": "7f6724dd", "key": "sk-…", "enabled": true, "label": null,
+    "max_concurrency": 2, "rpm": 30, "tpm": 50000
+  }],
   "max_concurrency": null,
   "rpm": null,
   "tpm": null,
@@ -118,9 +121,11 @@ local-router 的配置是**一个 JSON 文件 + 若干运行时文件**，没有
 | `id` | 模型名里的前缀（`deepseek/deepseek-chat`） | 唯一 |
 | `protocol` | 上游说哪种话 | `openai_chat` / `openai_responses` / `anthropic` / `gemini` / `qwenwork` |
 | `base_url` 等四个 | 同一家的不同协议各一个地址 | 留空则回落到 `base_url` |
-| `keys` | 这个家的多把 key | 故障时逐把试 |
-| `max_concurrency` | provider 级最大同时请求数 | 单把 key 可用自己的 `max_concurrency` 覆盖；超限排队，`0`/null 不限 |
-| `rpm` / `tpm` | 本地限流：每分钟请求数 / token 数 | 只对配了限制的 provider 生效；触发时换下一个路由目标，**不**触发 429 冷却（本地限流不是厂商 429） |
+| `keys` | 这个家的多把 key | 故障时逐把试；每把 key 可单独设置 `max_concurrency` / `rpm` / `tpm` |
+| `max_concurrency` | provider 级最大同时请求数 | 单把 key 可用自己的 `max_concurrency` 覆盖；超限排队，`0`/null 不限。上限热更新立即生效：降低不取消已在途请求，但不再放新请求 |
+| `rpm` / `tpm` | provider 级本地限流：每分钟请求数 / token 数 | 只对配了限制的 provider 生效；触发时换下一个路由目标，**不**触发 429 冷却（本地限流不是厂商 429） |
+| `keys[].max_concurrency` | 这把 API key 的最大同时请求数 | 超限在该 key 前排队；`null` 继承 provider 上限，`0` 明确表示这把 key 不限，正数单独设置。热更新立即生效 |
+| `keys[].rpm` / `keys[].tpm` | 这把 API key 自己的每分钟请求数 / token 数 | 与 provider 级限流独立；打满只跳过这把 key，继续试同 provider 的下一把 key；`0` / `null` 不限 |
 | `daily_tokens` | 每日 token 额度（UTC 自然日翻日） | `0` / `null` 不限；口径为 `total_tokens`（含缓存 token）。额度用尽后该 provider 的目标被跳过、换下一个成员，同样**不**触发 429 冷却。控制台用量页按 `usage.db` 显示已用 / 剩余，见 [BILLING.md](BILLING.md) |
 | `schedule` | 使用时段：每日时间窗口数组，空 = 全天可用 | `start`/`end` 为 `HH:MM` 墙钟；**结束早于开始表示跨午夜**（`22:00-08:00` = 今晚 22 点到明早 8 点），相等表示全天。`tz` 是 IANA 时区名（缺省本机时区）；`models` 空 = 全部模型，否则精确 id 或 `*` glob。多个窗口取**并集**。窗口外：组路由跳过该成员（不触发冷却），直连请求 429 + `Retry-After`（到窗口开始的秒数）；媒体（图像/视频）同样受限。热重载即时生效 |
 | `models` | **对外暴露的模型白名单**，也是**转发给上游的模型 id** | 路由到没列出的模型会 404；级联时外层可以直接写下游认识的 id（见 [examples/multi-machine](../examples/multi-machine/README.md)） |
