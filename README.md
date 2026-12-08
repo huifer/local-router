@@ -122,6 +122,10 @@ The full command reference lives in the Chinese manual,
 | [SECURITY.md](SECURITY.md) | Security model and vulnerability reporting |
 | [CHANGELOG.md](CHANGELOG.md) | Changes per version |
 
+## Used in production
+
+- [newtermradar.com](https://newtermradar.com) — AI-term radar service; routes its content-pipeline fallback provider chains through local-router.
+
 ## Security notes
 
 - Binds to loopback by default; with `--lan` or container exposure, `/api` and
