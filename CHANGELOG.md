@@ -8,6 +8,19 @@
 
 ### Added
 
+## [0.1.2] - 2026-12-11
+
+### Added
+
+- 控制台首屏截图（演示配置）：README 与 README.zh-CN 在标题下直接展示路由组页截图，展示
+  供应商卡片、模型列表、路由策略与故障转移成员；截图使用脱敏演示数据（`example.invalid`
+  端点、虚构模型名、占位密钥），不含任何真实凭据或路径。
+
+- `assets/console-routing-groups.png`：1440×987 PNG，经压缩后约 196KB，包含在发布包与
+  Cargo 打包文件列表中。
+
+### Added
+
 - **单把上游 API key 的并发与分钟级限流**：`ProviderKey` 新增
   `max_concurrency` / `rpm` / `tpm`，可按凭据独立设置最大同时请求数、
   每分钟请求数与每分钟 token 数。并发超限在该 key 前排队；RPM/TPM 超限只

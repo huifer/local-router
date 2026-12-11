@@ -1,6 +1,6 @@
 [package]
 name = "local-router"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 rust-version = "1.89"
 description = "A local AI gateway that gives every coding agent every model — web mode"
@@ -37,6 +37,7 @@ include = [
     "CONTRIBUTING.md",
     "CODE_OF_CONDUCT.md",
     "og-image.jpg",
+    "assets/console-routing-groups.png",
     "Dockerfile",
     "compose.yaml",
     ".dockerignore",

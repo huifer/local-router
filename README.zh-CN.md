@@ -6,6 +6,8 @@
 （Claude Code / Codex / Gemini CLI / OpenCode / 任何吃 base URL 的工具）
 提供统一、可路由、可观测的模型接口。
 
+![Routing groups console](assets/console-routing-groups.png)
+
 ## 特性
 
 - **Rust 单二进制**：网关 + React 控制台 + CLI，一个文件跑起来

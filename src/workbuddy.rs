@@ -1706,7 +1706,8 @@ mod tests {
     #[test]
     fn expired_times_accept_both_shapes() {
         // "YYYY-MM-DD HH:MM:SS" in the server's timezone.
-        let stamp = parse_expired_time("2026-12-01 08:30:00").unwrap();
+        // Use a date far in the future so the test doesn't rot.
+        let stamp = parse_expired_time("2099-12-01 08:30:00").unwrap();
         assert!(stamp > now_ms());
         // A bare millisecond timestamp.
         assert_eq!(parse_expired_time("1893456000000"), Some(1_893_456_000_000));

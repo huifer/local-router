@@ -6,6 +6,8 @@ A local AI gateway that puts all of your model providers behind one process and
 gives every coding agent — Claude Code, Codex, Gemini CLI, OpenCode, or any
 client that accepts a base URL — one routed, observable API.
 
+![Routing groups console](assets/console-routing-groups.png)
+
 ## Features
 
 - **One Rust binary**: gateway, React console, and CLI.
